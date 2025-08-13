@@ -1,0 +1,350 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>PhotoBooth</title>
+<style>
+  :root{--card-bg:#B59E7D;--accent:#111}
+  body{font-family:system-ui,-apple-system,Segoe UI,Roboto,Arial;margin:0;background:#584738;color:#cec1a8}
+  .wrap{max-width:940px;margin:28px auto;padding:20px}
+  h1{margin:0 0 50px;font-size:100px}
+  .grid{display:grid;grid-template-columns:repeat(2,1fr);gap:14px}
+  .slot-card{background:var(--card-bg);padding:12px;border-radius:10px;box-shadow:0 6px 18px rgba(0, 0, 0, 0.06);display:flex;flex-direction:column;gap:8px}
+  .slot-preview{width:100%;aspect-ratio:1/1.25;background:#918f8b;border-radius:6px;overflow:hidden;display:flex;align-items:center;justify-content:center;position:relative}
+  .slot-preview img{width:100%;height:100%;object-fit:cover;display:block}
+  .controls{display:flex;gap:8px;flex-wrap:wrap}
+  .controls button, .controls input[type=file], .top-actions button{cursor:pointer;padding:8px 10px;border-radius:8px;border:1px solid #ddd;background:rgb(222, 215, 215)}
+  .top-actions{display:flex;gap:8px;align-items:center;margin-bottom:14px}
+  .generate{background:#000;color:#000000;border:none}
+  #webcamModal{position:fixed;inset:0;background:rgba(0,0,0,0.6);display:none;align-items:center;justify-content:center;padding:20px}
+  .modalCard{width:100%;max-width:720px;background:white;padding:12px;border-radius:10px;display:flex;flex-direction:column;gap:8px}
+  video{width:100%;border-radius:6px;background:black}
+  .modalRow{display:flex;gap:8px;align-items:center;justify-content:flex-end}
+  .small{font-size:13px;padding:6px 8px}
+  footer{margin-top:20px;font-size:13px;color:#666}
+  @media(max-width:700px){.grid{grid-template-columns:1fr}}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>PhotoBooth</h1>
+
+  <div class="top-actions">
+    <div style="flex:1">Choose images (upload or use webcam). Then click <strong>to get you'r Photo Strip</strong>.</div>
+    <button id="generateBtn" class="generate" disabled>Generate Final Strip</button>
+  </div>
+
+  <div class="grid" id="slotsGrid">
+    <!-- 5 slot cards will be injected by JS -->
+  </div>
+
+  <footer>
+    CREATED BY KADEEJA SIMNA
+  </footer>
+</div>
+
+<!-- Webcam modal -->
+<div id="webcamModal">
+  <div class="modalCard">
+    <video autoplay playsinline id="webcamVideo"></video>
+    <div class="modalRow">
+      <button id="snapBtn" class="small">Capture</button>
+      <button id="closeCam" class="small">Cancel</button>
+    </div>
+  </div>
+</div>
+
+<script>
+/* -------------------------
+   Slot coordinates (measured from your strip.png)
+   Each entry: {x, y, w, h} (in pixels, based on strip.png size 675×1200)
+   These were detected from your provided strip image.
+   ------------------------- */
+const SLOT_POSITIONS = [
+  {x: 239, y: 295, w: 192, h: 151},
+  {x: 238, y: 461, w: 193, h: 161},
+  {x: 238, y: 640, w: 193, h: 160},
+  {x: 238, y: 816, w: 193, h: 165},
+  {x: 238, y: 997, w: 193, h: 165}
+];
+
+const STRIP_SRC = 'strip.png'; // must be in same folder
+const slotCount = SLOT_POSITIONS.length;
+
+const slotsGrid = document.getElementById('slotsGrid');
+const generateBtn = document.getElementById('generateBtn');
+
+let slotData = new Array(slotCount).fill(null); // will hold {src:imageDataURL, fileName}
+
+function createSlotCard(i){
+  const card = document.createElement('div');
+  card.className = 'slot-card';
+
+  const title = document.createElement('div');
+  title.textContent = `Slot ${i+1}`;
+  title.style.fontWeight='600';
+
+  const preview = document.createElement('div');
+  preview.className = 'slot-preview';
+  preview.id = `preview-${i}`;
+
+  // placeholder
+  const placeholder = document.createElement('div');
+  placeholder.style.color='#777';
+  placeholder.style.fontSize='13px';
+  placeholder.textContent='No image';
+  preview.appendChild(placeholder);
+
+  // controls
+  const controls = document.createElement('div');
+  controls.className='controls';
+
+  // file input
+  const fileInput = document.createElement('input');
+  fileInput.type = 'file';
+  fileInput.accept = 'image/*';
+  fileInput.addEventListener('change', (e)=>{
+    if(e.target.files && e.target.files[0]) handleFileForSlot(i, e.target.files[0]);
+  });
+
+  const camBtn = document.createElement('button');
+  camBtn.textContent='Use Webcam';
+  camBtn.addEventListener('click', ()=> openWebcamForSlot(i));
+
+  const removeBtn = document.createElement('button');
+  removeBtn.textContent='Remove';
+  removeBtn.addEventListener('click', ()=>{
+    slotData[i]=null;
+    updatePreview(i);
+  });
+
+  controls.appendChild(fileInput);
+  controls.appendChild(camBtn);
+  controls.appendChild(removeBtn);
+
+  card.appendChild(title);
+  card.appendChild(preview);
+  card.appendChild(controls);
+
+  return card;
+}
+
+for(let i=0;i<slotCount;i++){
+  slotsGrid.appendChild(createSlotCard(i));
+}
+
+/* -------------------------
+   Webcam handling (single global video, reused for slots)
+   ------------------------- */
+const webcamModal = document.getElementById('webcamModal');
+const webcamVideo = document.getElementById('webcamVideo');
+const snapBtn = document.getElementById('snapBtn');
+const closeCam = document.getElementById('closeCam');
+let currentWebcamSlot = null;
+let stream = null;
+
+async function openWebcamForSlot(slotIndex){
+  currentWebcamSlot = slotIndex;
+  try{
+    stream = await navigator.mediaDevices.getUserMedia({video:{facingMode:'user'}, audio:false});
+    webcamVideo.srcObject = stream;
+    webcamModal.style.display='flex';
+  }catch(err){
+    alert('Unable to access webcam: ' + err.message);
+  }
+}
+
+snapBtn.addEventListener('click', ()=>{
+  if(currentWebcamSlot===null) return;
+  // capture current frame
+  const v = webcamVideo;
+  const tmp = document.createElement('canvas');
+  tmp.width = v.videoWidth;
+  tmp.height = v.videoHeight;
+  const tctx = tmp.getContext('2d');
+  tctx.drawImage(v,0,0,tmp.width,tmp.height);
+  const dataURL = tmp.toDataURL('image/png');
+  slotData[currentWebcamSlot] = {src:dataURL, fileName: 'webcam.png'};
+  updatePreview(currentWebcamSlot);
+  closeWebcam();
+});
+
+closeCam.addEventListener('click', closeWebcam);
+
+function closeWebcam(){
+  webcamModal.style.display='none';
+  currentWebcamSlot = null;
+  if(stream){
+    stream.getTracks().forEach(t=>t.stop());
+    stream=null;
+  }
+}
+
+/* -------------------------
+   File handling & preview
+   ------------------------- */
+
+function handleFileForSlot(slotIndex, file){
+  const reader = new FileReader();
+  reader.onload = (e)=>{
+    slotData[slotIndex] = {src:e.target.result, fileName:file.name};
+    updatePreview(slotIndex);
+  };
+  reader.readAsDataURL(file);
+}
+
+function updatePreview(i){
+  const preview = document.getElementById(`preview-${i}`);
+  preview.innerHTML = ''; // clear
+  if(slotData[i] && slotData[i].src){
+    const img = document.createElement('img');
+    img.src = slotData[i].src;
+    img.alt = `slot-${i+1}`;
+    preview.appendChild(img);
+  } else {
+    const placeholder = document.createElement('div');
+    placeholder.style.color='#777';
+    placeholder.style.fontSize='13px';
+    placeholder.textContent='No image';
+    preview.appendChild(placeholder);
+  }
+  checkReadyToGenerate();
+}
+
+/* -------------------------
+   Helper: drawImageCover (center-crop like CSS object-fit:cover)
+   ------------------------- */
+function drawImageCover(ctx, img, x, y, w, h){
+  const imgRatio = img.width / img.height;
+  const boxRatio = w / h;
+  let drawWidth, drawHeight, offsetX, offsetY;
+  if(imgRatio > boxRatio){
+    // image wider -> fit height
+    drawHeight = h;
+    drawWidth = img.width * (h / img.height);
+    offsetX = x - (drawWidth - w) / 2;
+    offsetY = y;
+  } else {
+    // image taller -> fit width
+    drawWidth = w;
+    drawHeight = img.height * (w / img.width);
+    offsetX = x;
+    offsetY = y - (drawHeight - h) / 2;
+  }
+  ctx.drawImage(img, offsetX, offsetY, drawWidth, drawHeight);
+}
+
+/* -------------------------
+   Grayscale conversion for a region
+   ------------------------- */
+function toGrayscale(ctx, x, y, w, h){
+  try{
+    const imgData = ctx.getImageData(x,y,w,h);
+    const data = imgData.data;
+    for(let i=0;i<data.length;i+=4){
+      const r = data[i], g = data[i+1], b = data[i+2];
+      const avg = Math.round((r*0.2126 + g*0.7152 + b*0.0722));
+      data[i] = data[i+1] = data[i+2] = avg;
+    }
+    ctx.putImageData(imgData, x, y);
+  }catch(e){
+    // cross-origin or other errors could occur if images are from different origins
+    console.warn('grayscale failed:', e);
+  }
+}
+
+/* -------------------------
+   Final generation
+   ------------------------- */
+generateBtn.addEventListener('click', async ()=>{
+  // load strip image
+  const stripImg = await loadImageAsync(STRIP_SRC);
+  // create canvas of strip size
+  const canvas = document.createElement('canvas');
+  canvas.width = stripImg.width;
+  canvas.height = stripImg.height;
+  const ctx = canvas.getContext('2d');
+
+  // 1) fill with white (so final looks good when strip is transparent)
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0,0,canvas.width,canvas.height);
+
+// 2) place user's images into slots (no grayscale yet)
+for(let i=0;i<slotCount;i++){
+  const s = slotData[i];
+  const pos = SLOT_POSITIONS[i];
+  if(!s || !s.src) continue;
+  const img = await loadImageAsync(s.src);
+  drawImageCover(ctx, img, pos.x, pos.y, pos.w, pos.h);
+}
+
+// 3) overlay the strip
+ctx.drawImage(stripImg, 0, 0);
+
+// 4) now convert the ENTIRE final canvas to grayscale
+toGrayscale(ctx, 0, 0, canvas.width, canvas.height);
+
+
+  // 4) output final image in new tab with download button
+  const finalData = canvas.toDataURL('image/png');
+
+  const win = window.open('about:blank','_blank');
+  if(!win){
+    alert('Popup blocked — allow popups or download manually from canvas.');
+    return;
+  }
+  // write a small page with the image & download button
+  win.document.write(`
+    <title>Final Photo Strip</title>
+    <style>body{font-family:system-ui,Arial;margin:0;padding:16px;background:#f6f6f6;display:flex;flex-direction:column;align-items:center;gap:12px}
+           img{max-width:100%;height:auto;border-radius:6px;box-shadow:0 8px 20px rgba(0,0,0,0.12)}
+           .controls{display:flex;gap:8px}
+           button{padding:8px 12px;border-radius:8px;border:1px solid #ddd;background:#fff;cursor:pointer}
+           .download{background:#000;color:#fff;border:none}
+    </style>
+    <div>
+      <div style="margin-bottom:8px;font-weight:600">PhotoStrip</div>
+      <img id="finalImg" src="${finalData}" alt="Final Strip"/>
+      <div class="controls" style="margin-top:10px">
+        <button id="openTab">Thank You</button>
+        <button id="downloadBtn" class="download">Download image</button>
+      </div>
+    </div>
+    <scr` + `ipt>
+      const data = "${finalData}";
+      document.getElementById('openTab').addEventListener('click', ()=>{ window.open(data); });
+      document.getElementById('downloadBtn').addEventListener('click', ()=>{
+        const a = document.createElement('a'); a.href = data; a.download = 'photo_strip.png'; a.click();
+      });
+    </scr` + `ipt>
+  `);
+});
+
+/* -------------------------
+   Utilities
+   ------------------------- */
+function loadImageAsync(src){
+  return new Promise((resolve,reject)=>{
+    const img = new Image();
+    img.crossOrigin = 'anonymous'; // helpful if images from other origins
+    img.onload = ()=>resolve(img);
+    img.onerror = (e)=>reject(new Error('Image load error: ' + src));
+    img.src = src;
+  });
+}
+
+function checkReadyToGenerate(){
+  // enable generate only when all slots filled
+  const allFilled = slotData.every(s => s && s.src);
+  generateBtn.disabled = !allFilled;
+}
+
+/* -------------------------
+   Initialize previews empty
+   ------------------------- */
+for(let i=0;i<slotCount;i++) updatePreview(i);
+
+</script>
+</body>
+</html>
